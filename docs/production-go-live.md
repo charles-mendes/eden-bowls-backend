@@ -2,11 +2,11 @@
 
 This checklist is the backend cutover. It does not add a migration and it does not add `migrate:revert`.
 
-## Hosts that exist today
+## Hosts
 
-`infra/caddy/Caddyfile` serves a static landing from `/srv/edenbowls` for `edenbowls.com` and `edenbowls.com.br`. `www.edenbowls.com` redirects to `https://edenbowls.com`. `www.edenbowls.com.br` redirects to `https://edenbowls.com.br`.
+The step-by-step deploy (servers, GitHub, first run, go-live) is in [production-deploy.md](production-deploy.md).
 
-The same file reverse-proxies only the QA hosts `qa.edenbowls.com`, `qa-admin.edenbowls.com`, and `qa-api.edenbowls.com`. Production API and admin hostnames are not in `infra/caddy/Caddyfile`. Do not invent them here. Apex blocks stay as they are.
+`infra/caddy/Caddyfile` reverse-proxies the QA hosts `qa.edenbowls.com`, `qa-admin.edenbowls.com`, `qa-api.edenbowls.com` and the production hosts `api.edenbowls.com` and `admin.edenbowls.com`. `edenbowls.com` serves the static landing from `/srv/edenbowls` until `.env.proxy` sets `EDENBOWLS_COM_MODE=store`, then the production store. `edenbowls.com.br` stays on the landing: Brazil is not part of the launch. `www.edenbowls.com` redirects to `https://edenbowls.com`. `www.edenbowls.com.br` redirects to `https://edenbowls.com.br`.
 
 The store repo constant `DOMAIN_COM_URL` is `https://www.edenbowls.com`. `DOMAIN_COMBR_URL` is `https://www.edenbowls.com.br`. Those `www` URLs do not match the apex redirect above. Fixing that constant is outside this backend change.
 
@@ -18,7 +18,7 @@ The store repo constant `DOMAIN_COM_URL` is `https://www.edenbowls.com`. `DOMAIN
 - `AUTH_OTP_PEPPER` or `AUTH_SALT` (the JWT secret is not a pepper)
 - `AUTH_SMTP_HOST` and `AUTH_MAIL_FROM`
 - Stripe US secret and webhook secret (`STRIPE_US_SECRET_KEY` and `STRIPE_US_WEBHOOK_SECRET` only; `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` are not read)
-- `STRIPE_BR_SECRET_KEY` and `STRIPE_BR_WEBHOOK_SECRET`
+- `STRIPE_BR_SECRET_KEY` and `STRIPE_BR_WEBHOOK_SECRET`, only when `STRIPE_BR_ENABLED=true`
 - `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET`, `UPS_ACCOUNT_NUMBER`
 - `METRICS_TOKEN`
 - `DB_PASSWORD`
@@ -54,9 +54,9 @@ Register webhooks at:
 - `https://api.edenbowls.com/stripe/v1/webhook/br`
 - `https://api.edenbowls.com/stripe/v1/webhook/us`
 
-`api.edenbowls.com` is not a host in `infra/caddy/Caddyfile`. A live signed-event check is blocked until DNS, TLS, and a reverse proxy outside this repo route `POST /stripe/v1/webhook/br` and `POST /stripe/v1/webhook/us` to the production API. Do not add that hostname to the Caddyfile. The two live webhook endpoints stay disabled until that host routes both paths and the live signing secrets are loaded. Live secrets are written only after the ledger count and the customer-meta count are each zero, including when a ledger price id is a seed placeholder.
+`api.edenbowls.com` routes to the production API once its DNS record exists. The US launch registers only the live US endpoint; the live BR endpoint stays off while `STRIPE_BR_ENABLED=false`. Live secrets are written only after the ledger count and the customer-meta count are each zero, including when a ledger price id is a seed placeholder.
 
-`main` does not deploy QA. `deploy.yml` exists on `ci/minimal-ci` and publishes QA only after that branch is merged and CI on `main` succeeds. The QA host `.env` is what compose reads. `EDEN_RUNTIME` must already be set before a process that requires it is started. This repo has no production deploy workflow.
+`deploy.yml` publishes QA after CI on `main` succeeds. `deploy-production.yml` publishes production only by hand, after a reviewer of the GitHub Environment `production` approves, and dumps the database first. Each host `.env` is what compose reads. `EDEN_RUNTIME` must already be set before a process that requires it is started.
 
 Production Stripe rollback stops the production store, because `STRIPE_BR_ENABLED=false` only stops Brazil. QA Stripe rollback restores the dump taken before the retire script. Repeating the cutover deletes `background_job_cursors` where `job_name` is `stripe_ledger_retire`. Schema-migration rollback stays a database dump restore.
 

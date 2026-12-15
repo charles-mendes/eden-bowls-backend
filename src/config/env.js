@@ -179,18 +179,20 @@ function assertProductionEnv(rawEnv, resolved) {
   requireProductionSecret('AUTH_MAIL_FROM', resolved.AUTH_MAIL_FROM);
   requireProductionSecret('STRIPE_US_SECRET_KEY', resolved.STRIPE_US_SECRET_KEY);
   requireProductionSecret('STRIPE_US_WEBHOOK_SECRET', resolved.STRIPE_US_WEBHOOK_SECRET);
-  requireProductionSecret('STRIPE_BR_SECRET_KEY', resolved.STRIPE_BR_SECRET_KEY);
-  requireProductionSecret('STRIPE_BR_WEBHOOK_SECRET', resolved.STRIPE_BR_WEBHOOK_SECRET);
+  const stripeBrFlag = String(rawEnv.STRIPE_BR_ENABLED ?? '').trim().toLowerCase();
+  if (stripeBrFlag !== 'true' && stripeBrFlag !== 'false') {
+    throw new Error('STRIPE_BR_ENABLED must be true or false in production.');
+  }
+  // The US launch runs with Brazil off and no Brazil Stripe account: the keys are required only when it is on.
+  if (stripeBrFlag === 'true') {
+    requireProductionSecret('STRIPE_BR_SECRET_KEY', resolved.STRIPE_BR_SECRET_KEY);
+    requireProductionSecret('STRIPE_BR_WEBHOOK_SECRET', resolved.STRIPE_BR_WEBHOOK_SECRET);
+  }
   requireProductionSecret('UPS_CLIENT_ID', resolved.UPS_CLIENT_ID);
   requireProductionSecret('UPS_CLIENT_SECRET', resolved.UPS_CLIENT_SECRET);
   requireProductionSecret('UPS_ACCOUNT_NUMBER', resolved.UPS_ACCOUNT_NUMBER);
   requireProductionSecret('METRICS_TOKEN', resolved.METRICS_TOKEN);
   requireProductionSecret('DB_PASSWORD', resolved.DB_PASSWORD);
-
-  const stripeBrFlag = String(rawEnv.STRIPE_BR_ENABLED ?? '').trim().toLowerCase();
-  if (stripeBrFlag !== 'true' && stripeBrFlag !== 'false') {
-    throw new Error('STRIPE_BR_ENABLED must be true or false in production.');
-  }
 
   let issuer;
   try {

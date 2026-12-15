@@ -1,0 +1,198 @@
+name: deploy-production
+
+# Manual only. Actions → deploy-production → Run workflow. The deploy job waits for a reviewer of the
+# GitHub Environment "production" (Settings → Environments → production → Required reviewers).
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit da main a publicar (40 caracteres). Vazio publica o último commit da main.
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: deploy-production-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Conferir commit e CI
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SHA: ${{ inputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          case "$sha" in
+            *[!0-9a-f]*|"") echo "SHA inválido: $sha"; exit 1 ;;
+          esac
+          if [ "${#sha}" -ne 40 ]; then
+            echo "Informe o SHA completo (40 caracteres)."
+            exit 1
+          fi
+          status="$(gh api "repos/$REPO/compare/main...$sha" --jq .status)"
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "O commit $sha não está na main (compare: $status)."
+            exit 1
+          fi
+          ci="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+          if [ "$ci" -lt 1 ]; then
+            echo "O CI da main não passou para $sha. Produção só recebe commit com CI verde."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Commit $sha aprovado no CI."
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: production
+      url: https://api.edenbowls.com/health
+    steps:
+      - name: Publicar API em produção
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          DEPLOY_SHA: ${{ needs.check.outputs.sha }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          command_timeout: 30m
+          envs: DEPLOY_SHA
+          script: |
+            set -eu
+
+            APP_DIR=/var/www/html/production/eden-bowls-backend
+            BACKUP_DIR=/var/backups/eden-bowls-prd
+            COMPOSE_FILE=docker-compose.production.yml
+            DB_CONTAINER=eden-bowls-mysql-prd
+
+            if [ ! -d "$APP_DIR/.git" ]; then
+              echo "$APP_DIR não existe. Faça o clone e crie o .env (docs/production-deploy.md) antes do primeiro deploy."
+              exit 1
+            fi
+            cd "$APP_DIR"
+
+            git_cmd() {
+              git -c safe.directory="$APP_DIR" "$@"
+            }
+
+            compose() {
+              docker compose --env-file .env -f "$COMPOSE_FILE" "$@"
+            }
+
+            wait_http() {
+              url="$1"
+              i=0
+              code=""
+              while [ "$i" -lt 60 ]; do
+                code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$url" || true)"
+                if [ "$code" = "200" ]; then
+                  echo "$url HTTP 200"
+                  return 0
+                fi
+                i=$((i + 1))
+                sleep 2
+              done
+              echo "$url não respondeu 200 (último código: ${code:-nenhum})"
+              return 1
+            }
+
+            case "${DEPLOY_SHA:-}" in
+              *[!0-9a-f]*|"") echo "DEPLOY_SHA ausente ou inválido."; exit 1 ;;
+            esac
+            if [ "${#DEPLOY_SHA}" -ne 40 ]; then
+              echo "DEPLOY_SHA ausente ou inválido."
+              exit 1
+            fi
+
+            if [ ! -f .env ]; then
+              echo "Arquivo .env não encontrado em $APP_DIR"
+              exit 1
+            fi
+            if ! grep -qx 'EDEN_RUNTIME=production' .env; then
+              echo "O .env de $APP_DIR não tem EDEN_RUNTIME=production. O deploy parou."
+              exit 1
+            fi
+            HTTP_PORT="$(sed -n 's/^BACKEND_HTTP_PORT=//p' .env | tail -n 1)"
+            HTTP_PORT="${HTTP_PORT:-3100}"
+            HEALTH_URL="http://127.0.0.1:$HTTP_PORT/health"
+
+            dirty="$(git_cmd status --porcelain --untracked-files=no)"
+            if [ -n "$dirty" ]; then
+              echo "Há alterações locais em arquivos versionados. O deploy parou para não sobrescrever o servidor."
+              printf '%s\n' "$dirty"
+              exit 1
+            fi
+
+            PREV="$(git_cmd rev-parse HEAD)"
+            echo "Publicando API $DEPLOY_SHA (atual: $PREV)"
+
+            export GIT_TERMINAL_PROMPT=0
+            git_cmd fetch origin main
+            if ! git_cmd cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null; then
+              git_cmd fetch --unshallow origin main 2>/dev/null || git_cmd fetch origin main
+            fi
+            if ! git_cmd merge-base --is-ancestor "$DEPLOY_SHA" origin/main; then
+              echo "O commit $DEPLOY_SHA não está em origin/main."
+              exit 1
+            fi
+
+            # Migrations run when the API boots, so the database is dumped before every deploy.
+            # Rollback of a migration is restoring this dump (there is no migrate:revert).
+            if [ "$(docker inspect -f '{{.State.Running}}' "$DB_CONTAINER" 2>/dev/null || true)" = "true" ]; then
+              mkdir -p "$BACKUP_DIR"
+              dump="$BACKUP_DIR/eden_bowls-$(date -u +%Y%m%dT%H%M%SZ)-$(printf %.12s "$PREV").sql"
+              docker exec "$DB_CONTAINER" sh -c \
+                'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction --routines --triggers --set-gtid-purged=OFF --databases "$MYSQL_DATABASE"' \
+                > "$dump"
+              if [ ! -s "$dump" ]; then
+                echo "O dump saiu vazio. O deploy parou."
+                exit 1
+              fi
+              gzip "$dump"
+              echo "Backup: $dump.gz"
+              ls -1t "$BACKUP_DIR"/eden_bowls-*.sql.gz | tail -n +31 | xargs -r rm -f
+            else
+              echo "MySQL de produção ainda não está rodando: primeiro deploy, sem backup."
+            fi
+
+            git_cmd checkout --detach "$DEPLOY_SHA"
+            compose up -d --build
+            if wait_http "$HEALTH_URL"; then
+              curl -fsS --max-time 10 "$HEALTH_URL"
+              echo
+              echo "API de produção publicada em $DEPLOY_SHA"
+              exit 0
+            fi
+
+            echo "Últimas linhas do container da API:"
+            compose logs --no-color --tail 120 api || true
+            if [ "$PREV" != "$DEPLOY_SHA" ]; then
+              echo "Voltando o código para $PREV. Se uma migration já rodou, restaure o último backup de $BACKUP_DIR."
+              git_cmd checkout --detach "$PREV"
+              compose up -d --build api cron
+              wait_http "$HEALTH_URL" || true
+            fi
+            exit 1
+
+      - name: Conferir pelo domínio público
+        continue-on-error: true
+        run: |
+          curl -fsS --max-time 10 https://api.edenbowls.com/health

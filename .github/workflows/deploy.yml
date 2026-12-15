@@ -115,24 +115,42 @@ jobs:
             curl -fsS --max-time 10 http://127.0.0.1:3000/health
             echo
 
+            # The proxy serves QA and production. It is its own compose project (eden-bowls-proxy).
+            # A changed Caddyfile is validated first and then reloaded in place: when the new file is
+            # invalid the deploy stops and Caddy keeps serving the config it already has.
+            proxy() {
+              docker compose --env-file .env.proxy -f docker-compose.proxy.yml "$@"
+            }
+
             reload_caddy=0
             if [ "$PREV" = "$DEPLOY_SHA" ]; then
               reload_caddy=0
-            elif names="$(git_cmd diff --name-only "$PREV" "$DEPLOY_SHA" -- infra/caddy/Caddyfile docker-compose.proxy.yml)"; then
+            elif names="$(git_cmd diff --name-only "$PREV" "$DEPLOY_SHA" -- infra/caddy docker-compose.proxy.yml)"; then
               if [ -n "$names" ]; then
                 echo "Caddyfile ou proxy mudou:"
                 printf '%s\n' "$names"
                 reload_caddy=1
               fi
             else
-              echo "Não foi possível comparar o Caddyfile com o commit anterior. Recriando o proxy."
+              echo "Não foi possível comparar o Caddyfile com o commit anterior. Recarregando o proxy."
               reload_caddy=1
             fi
 
             if [ "$reload_caddy" -eq 1 ]; then
-              docker compose --env-file .env.proxy -f docker-compose.proxy.yml up -d --force-recreate
-            else
-              docker compose --env-file .env.proxy -f docker-compose.proxy.yml up -d
+              proxy run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            fi
+
+            # One time: the proxy used to run inside the eden-bowls-backend project. Remove that
+            # container so the eden-bowls-proxy one can bind 80/443. The certificate volumes are kept.
+            if docker ps -a --format '{{.Names}}' | grep -qx eden-bowls-backend-caddy-1; then
+              echo "Movendo o proxy para o projeto eden-bowls-proxy."
+              docker rm -f eden-bowls-backend-caddy-1
+            fi
+
+            # Recreates the container only when docker-compose.proxy.yml or .env.proxy changed.
+            proxy up -d
+            if [ "$reload_caddy" -eq 1 ]; then
+              proxy exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
             fi
 
             echo "API publicada em $DEPLOY_SHA"

@@ -1,3 +1,8 @@
+# The one public proxy on the VPS. It serves QA and production, so it is its own compose project and
+# neither application deploy recreates it: .github/workflows/deploy.yml validates a changed Caddyfile and
+# reloads it in place, so an invalid file leaves the running config serving.
+name: eden-bowls-proxy
+
 services:
   caddy:
     image: caddy:2
@@ -9,6 +14,11 @@ services:
       API_UPSTREAM: ${API_UPSTREAM:-127.0.0.1:3000}
       FRONTEND_UPSTREAM: ${FRONTEND_UPSTREAM:-127.0.0.1:4173}
       ADMIN_UPSTREAM: ${ADMIN_UPSTREAM:-127.0.0.1:4174}
+      API_PRD_UPSTREAM: ${API_PRD_UPSTREAM:-127.0.0.1:3100}
+      FRONTEND_PRD_UPSTREAM: ${FRONTEND_PRD_UPSTREAM:-127.0.0.1:4175}
+      ADMIN_PRD_UPSTREAM: ${ADMIN_PRD_UPSTREAM:-127.0.0.1:4176}
+      # landing (coming-soon page) or store (production store). Switch at go-live.
+      EDENBOWLS_COM_MODE: ${EDENBOWLS_COM_MODE:-landing}
     volumes:
       # Mount the directory, not the file: git replaces Caddyfile with a new inode on checkout and a
       # single-file bind mount would keep serving the old one.
@@ -18,5 +28,9 @@ services:
       - caddy_config:/config
 
 volumes:
+  # Keep the volumes the proxy had while it ran inside the eden-bowls-backend project: the TLS
+  # certificates and the ACME account live there.
   caddy_data:
+    name: eden-bowls-backend_caddy_data
   caddy_config:
+    name: eden-bowls-backend_caddy_config
