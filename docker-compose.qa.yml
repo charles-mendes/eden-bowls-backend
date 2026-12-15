@@ -2,6 +2,8 @@ services:
   db:
     image: mysql:8.4
     container_name: eden-bowls-mysql-qa
+    # QA shares the VPS with production: a capped QA never starves production of memory.
+    mem_limit: 1g
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
@@ -27,6 +29,8 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: eden-bowls-backend-qa
+    # QA shares the VPS with production: a capped QA never starves production of memory.
+    mem_limit: 768m
     restart: unless-stopped
     depends_on:
       db:
@@ -67,6 +71,8 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: eden-bowls-backend-qa-cron
+    # QA shares the VPS with production: a capped QA never starves production of memory.
+    mem_limit: 512m
     restart: unless-stopped
     depends_on:
       db:

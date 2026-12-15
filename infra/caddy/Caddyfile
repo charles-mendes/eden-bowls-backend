@@ -33,12 +33,19 @@
   }
 }
 
+(proxy_headers) {
+  header_up Host {host}
+  header_up X-Forwarded-Host {host}
+  header_up X-Forwarded-Proto {scheme}
+  header_up X-Forwarded-Uri {uri}
+}
+
 (landing_static_cache) {
   @public_media path /favicon.ico /favicon-16x16.png /favicon-32x32.png /apple-touch-icon.png /fonts/*
   header @public_media Cache-Control "public, max-age=604800"
 }
 
-http://edenbowls.com, http://www.edenbowls.com, http://edenbowls.com.br, http://www.edenbowls.com.br, http://qa.edenbowls.com, http://www.qa.edenbowls.com, http://qa-admin.edenbowls.com, http://www.qa-admin.edenbowls.com, http://qa-api.edenbowls.com {
+http://edenbowls.com, http://www.edenbowls.com, http://edenbowls.com.br, http://www.edenbowls.com.br, http://qa.edenbowls.com, http://www.qa.edenbowls.com, http://qa-admin.edenbowls.com, http://www.qa-admin.edenbowls.com, http://qa-api.edenbowls.com, http://api.edenbowls.com, http://www.api.edenbowls.com, http://admin.edenbowls.com, http://www.admin.edenbowls.com {
   @not_acme not path /.well-known/acme-challenge/*
   redir @not_acme https://{host}{uri} 301
 }
@@ -52,9 +59,9 @@ www.edenbowls.com {
   }
 }
 
-edenbowls.com {
-  encode zstd gzip
-  import security_headers
+# edenbowls.com serves the coming-soon page until .env.proxy sets EDENBOWLS_COM_MODE=store, then the
+# production store. Caddy replaces {$...} before parsing, so the import picks one of these two snippets.
+(edenbowls_com_landing) {
   import landing_static_cache
   header Link "</sitemap.xml>; rel=\"sitemap\""
 
@@ -63,6 +70,67 @@ edenbowls.com {
     @root_index_com path /
     rewrite @root_index_com /index.html
     file_server
+  }
+}
+
+(edenbowls_com_store) {
+  handle {
+    reverse_proxy {$FRONTEND_PRD_UPSTREAM} {
+      import proxy_headers
+    }
+  }
+}
+
+edenbowls.com {
+  encode zstd gzip
+  import security_headers
+  import edenbowls_com_{$EDENBOWLS_COM_MODE:landing}
+}
+
+# www of the production hosts: same pattern as www.edenbowls.com (http → https → host without www).
+www.api.edenbowls.com {
+  import qa_noindex
+  import security_headers
+
+  handle {
+    redir https://api.edenbowls.com{uri} 301
+  }
+}
+
+www.admin.edenbowls.com {
+  import qa_noindex
+  import security_headers
+
+  handle {
+    redir https://admin.edenbowls.com{uri} 301
+  }
+}
+
+# Production API (US launch). Stripe webhooks arrive at /stripe/v1/webhook/us.
+api.edenbowls.com {
+  encode zstd gzip
+  import qa_noindex
+  import security_headers
+  import qa_robots
+
+  handle {
+    reverse_proxy {$API_PRD_UPSTREAM} {
+      import proxy_headers
+    }
+  }
+}
+
+# Production admin panel.
+admin.edenbowls.com {
+  encode zstd gzip
+  import qa_noindex
+  import security_headers
+  import qa_robots
+
+  handle {
+    reverse_proxy {$ADMIN_PRD_UPSTREAM} {
+      import proxy_headers
+    }
   }
 }
 

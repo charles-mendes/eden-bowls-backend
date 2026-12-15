@@ -211,6 +211,17 @@ describe('parseEnv', () => {
     expect(env.STRIPE_BR_ENABLED).toBe(false);
   });
 
+  // US-only launch: production boots with Brazil off and no Brazil Stripe account.
+  test('requires the Brazil Stripe secrets only when Brazil is enabled', () => {
+    const noBr = { STRIPE_BR_SECRET_KEY: '', STRIPE_BR_WEBHOOK_SECRET: '' };
+    const env = parseEnv(productionEnv({ ...noBr, STRIPE_BR_ENABLED: 'false' }));
+    expect(env.STRIPE_BR_ENABLED).toBe(false);
+    expect(env.STRIPE_BR_SECRET_KEY).toBeFalsy();
+    expect(() => parseEnv(productionEnv({ ...noBr, STRIPE_BR_ENABLED: 'true' }))).toThrow(/STRIPE_BR_SECRET_KEY/);
+    expect(() => parseEnv(productionEnv({ STRIPE_BR_WEBHOOK_SECRET: '', STRIPE_BR_ENABLED: 'true' })))
+      .toThrow(/STRIPE_BR_WEBHOOK_SECRET/);
+  });
+
   test.each(['1', 'yes', 'on', ''])('rejects STRIPE_BR_ENABLED=%j in production', (value) => {
     expect(() => parseEnv(productionEnv({ STRIPE_BR_ENABLED: value }))).toThrow(/STRIPE_BR_ENABLED/);
   });
