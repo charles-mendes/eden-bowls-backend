@@ -38,7 +38,18 @@ describeIntegration('production block moves trial_end, wired like index.js (MySQ
   let admin;
   let stripe;
 
+  // The scenarios below charge on fixed days (5 and 14 December 2026). The services compare them with the
+  // current time, so the clock is frozen before those days. Only Date is faked: timers stay real for MySQL.
+  const FROZEN_NOW = new Date('2026-11-20T12:00:00Z');
+
   beforeAll(async () => {
+    jest.useFakeTimers({
+      now: FROZEN_NOW,
+      doNotFake: [
+        'hrtime', 'nextTick', 'performance', 'queueMicrotask', 'setImmediate', 'clearImmediate',
+        'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'
+      ]
+    });
     await dataSource.initialize();
     await dataSource.query(`CREATE TABLE \`${ledgerTable}\` LIKE \`stripe_subscriptions\``);
     await dataSource.query(`CREATE TABLE \`${cycleTable}\` LIKE \`subscription_production_cycles\``);
@@ -85,6 +96,7 @@ describeIntegration('production block moves trial_end, wired like index.js (MySQ
       }
       await dataSource.destroy();
     }
+    jest.useRealTimers();
   });
 
   async function subscription(subscriptionId, account, chargeAt, address) {
