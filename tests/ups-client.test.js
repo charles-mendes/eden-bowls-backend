@@ -3,8 +3,8 @@ const {
   UpsClient,
   UPS_BASE_URLS,
   resolveUpsTarget,
-  setSkipDryIceInTest,
-  currentSkipDryIceInTest
+  shipmentDeclaresDryIce,
+  dryIceRequiresAir
 } = require('../src/infrastructure/shipping/ups-client');
 
 const CIE = 'https://wwwcie.ups.com';
@@ -377,11 +377,9 @@ describe('UpsClient shipment with several boxes', () => {
     expect(shipped).toHaveLength(2);
     expect(shipped.map((entry) => entry.PackageWeight.Weight)).toEqual(['37.5', '20.2']);
     expect(shipped.map((entry) => entry.Dimensions.Length)).toEqual(['18', '18']);
+    // Ground (the default service) inside the contiguous states: no dry ice declaration (dry-ice-ground).
     for (const entry of shipped) {
-      expect(entry.PackageServiceOptions.DryIce).toEqual({
-        RegulationSet: 'CFR',
-        DryIceWeight: { UnitOfMeasurement: { Code: '00', Description: 'Kilograms' }, Weight: '0.5' }
-      });
+      expect(entry).not.toHaveProperty('PackageServiceOptions');
       expect(entry.Packaging).toMatchObject({ Code: '02' });
     }
     expect(result.trackingNumber).toBe('1ZBOX1');
@@ -498,7 +496,7 @@ describe('UPS pickup', () => {
   });
 });
 
-describe('UPS dry ice declaration', () => {
+describe('UPS dry ice declaration (dry-ice-ground)', () => {
   const DRY_ICE = {
     DryIce: {
       RegulationSet: 'CFR',
@@ -511,10 +509,14 @@ describe('UPS dry ice declaration', () => {
     package: { weight_lb: 10, length_in: 12, width_in: 12, height_in: 12, dry_ice_kg: 0.5 }
   };
 
+  // Answers like UPS: a Shop request that declares dry ice gets no Ground row.
   function upsWithRates() {
-    const rated = () => jsonResponse(200, {
-      RateResponse: { RatedShipment: [{ Service: { Code: '03' }, TotalCharges: { MonetaryValue: '22.65', CurrencyCode: 'USD' } }] }
-    });
+    const rated = (url, init) => {
+      const declared = Boolean(JSON.parse(init.body).RateRequest.Shipment.Package.PackageServiceOptions);
+      const rows = [{ Service: { Code: '02' }, TotalCharges: { MonetaryValue: '61.10', CurrencyCode: 'USD' } }];
+      if (!declared) rows.unshift({ Service: { Code: '03' }, TotalCharges: { MonetaryValue: '33.44', CurrencyCode: 'USD' } });
+      return jsonResponse(200, { RateResponse: { RatedShipment: rows } });
+    };
     return fakeUps({
       '/api/rating/v2403/Shop': rated,
       '/api/rating/v2403/Shoptimeintransit': rated,
@@ -524,82 +526,120 @@ describe('UPS dry ice declaration', () => {
     });
   }
 
-  const bodyOf = (calls, path) => JSON.parse(calls.find((call) => new URL(call.url).pathname.endsWith(path)).init.body);
+  const bodiesOf = (calls, path) => calls
+    .filter((call) => new URL(call.url).pathname.endsWith(path))
+    .map((call) => JSON.parse(call.init.body));
+  const bodyOf = (calls, path) => bodiesOf(calls, path)[0];
 
-  test('Label with the deploy value: 0.5 kg under CFR on the package, service 03', async () => {
+  test('Ground label inside the contiguous states goes without the declaration and keeps the weight', async () => {
     const { fetchImpl, calls } = upsWithRates();
-    const ups = clientFromEnv(envFor('local'), fetchImpl);
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
 
     await ups.createShipment({ ...parties, serviceCode: '03' });
 
     const shipment = bodyOf(calls, '/ship').ShipmentRequest.Shipment;
     expect(shipment.Service).toMatchObject({ Code: '03' });
-    expect(shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
+    expect(shipment.Package).not.toHaveProperty('PackageServiceOptions');
+    expect(shipment.Package.PackageWeight.Weight).toBe('10');
     expect(shipment.Package.Packaging).toMatchObject({ Code: '02' });
-    expect(shipment.Package.PackagingType).toBeUndefined();
   });
 
-  test('Shop and Shoptimeintransit rate requests carry the same block', async () => {
+  test('an air label keeps 0.5 kg under CFR', async () => {
+    const { fetchImpl, calls } = upsWithRates();
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
+
+    await ups.createShipment({ ...parties, serviceCode: '02' });
+
+    expect(bodyOf(calls, '/ship').ShipmentRequest.Shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
+  });
+
+  test('Ground-only quote: one request without the declaration, and Ground is picked', async () => {
+    const { fetchImpl, calls } = upsWithRates();
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
+
+    const rated = await ups.rate({ ...parties, allowedServiceCodes: ['03'], withTransit: true, pickupDate: new Date('2026-12-16T12:00:00Z') });
+
+    const requests = bodiesOf(calls, '/Shoptimeintransit');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].RateRequest.Shipment.Package).not.toHaveProperty('PackageServiceOptions');
+    expect(requests[0].RateRequest.Shipment.ShipmentTotalWeight.Weight).toBe('10');
+    expect(rated).toMatchObject({ serviceCode: '03', monetaryValue: 33.44 });
+  });
+
+  test('Ground and air allowed: Ground is rated without the declaration and air with it', async () => {
+    const { fetchImpl, calls } = upsWithRates();
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
+
+    const rated = await ups.rate({ ...parties, allowedServiceCodes: ['03', '02'] });
+
+    const requests = bodiesOf(calls, '/rating/v2403/Shop');
+    expect(requests).toHaveLength(2);
+    const options = requests.map((body) => body.RateRequest.Shipment.Package.PackageServiceOptions);
+    expect(options).toEqual(expect.arrayContaining([undefined, DRY_ICE]));
+    expect(rated.ratedShipments.map((row) => row.Service.Code).sort()).toEqual(['02', '03']);
+    expect(rated.serviceCode).toBe('03');
+  });
+
+  test('air-only quote declares the dry ice', async () => {
+    const { fetchImpl, calls } = upsWithRates();
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
+
+    const rated = await ups.rate({ ...parties, allowedServiceCodes: ['02'] });
+
+    const requests = bodiesOf(calls, '/rating/v2403/Shop');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].RateRequest.Shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
+    expect(rated.serviceCode).toBe('02');
+  });
+
+  test.each([
+    ['Alaska', { zipcode: '99501', state: 'AK' }],
+    ['Hawaii', { zipcode: '96813', state: 'HI' }],
+    ['Puerto Rico', { zipcode: '00901', state: 'PR' }],
+    ['Hawaii by ZIP alone', { zipcode: '96813' }],
+    ['Avalon, CA', { zipcode: '90704', state: 'CA' }]
+  ])('%s must travel by air: the declaration stays and a Ground-only quote finds no rate', async (_name, shipTo) => {
+    const { fetchImpl, calls } = upsWithRates();
+    const ups = clientFromEnv(envFor('production', { UPS_ENV: 'production' }), fetchImpl);
+
+    await expect(ups.rate({ ...parties, shipTo, allowedServiceCodes: ['03'] })).rejects.toMatchObject({
+      details: { code: 'ups_no_rates' }
+    });
+    expect(bodyOf(calls, '/rating/v2403/Shop').RateRequest.Shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
+
+    await ups.createShipment({ ...parties, shipTo, serviceCode: '03' });
+    expect(bodyOf(calls, '/ship').ShipmentRequest.Shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
+  });
+
+  test('CIE follows the same rule as production', async () => {
     const { fetchImpl, calls } = upsWithRates();
     const ups = clientFromEnv(envFor('local'), fetchImpl);
+    expect(ups.envName).toBe('cie');
 
-    await ups.rate(parties);
-    await ups.rate({ ...parties, withTransit: true, pickupDate: new Date('2026-11-10T12:00:00Z') });
+    await ups.rate({ ...parties, allowedServiceCodes: ['03'] });
 
-    expect(bodyOf(calls, '/rating/v2403/Shop').RateRequest.Shipment.Package.PackageServiceOptions).toEqual(DRY_ICE);
-    const transit = bodyOf(calls, '/Shoptimeintransit').RateRequest.Shipment;
-    expect(transit.Package.PackageServiceOptions).toEqual(DRY_ICE);
-    expect(transit.ShipmentTotalWeight).toEqual({ UnitOfMeasurement: { Code: 'LBS', Description: 'Pounds' }, Weight: '10' });
+    expect(bodyOf(calls, '/rating/v2403/Shop').RateRequest.Shipment.Package).not.toHaveProperty('PackageServiceOptions');
   });
 
   test('sends the weight with one decimal place and no medical or audit flag', () => {
-    const block = client().buildPackage({ weight_lb: 10, dry_ice_kg: 2 }).PackageServiceOptions.DryIce;
+    const block = client().buildPackage({ weight_lb: 10, dry_ice_kg: 2 }, { declareDryIce: true }).PackageServiceOptions.DryIce;
 
     expect(block.DryIceWeight.Weight).toBe('2.0');
     expect(block).not.toHaveProperty('MedicalUseIndicator');
     expect(block).not.toHaveProperty('AuditRequired');
   });
 
-  test('a package without dry ice sends no service options', () => {
-    expect(client().buildPackage({ weight_lb: 10 })).not.toHaveProperty('PackageServiceOptions');
+  test('a package without dry ice sends no service options, even on an air service', () => {
+    expect(client().buildPackage({ weight_lb: 10 }, { declareDryIce: true })).not.toHaveProperty('PackageServiceOptions');
+    expect(shipmentDeclaresDryIce({ dryIceKg: 0, serviceCode: '02', shipFrom: {}, shipTo: {} })).toBe(false);
   });
 
-  describe('skip_dry_ice_in_test switch', () => {
-    afterEach(() => setSkipDryIceInTest(false));
-
-    test('on: CIE quotes and labels go without the declaration, and keep the package weight', async () => {
-      setSkipDryIceInTest(true);
-      const { fetchImpl, calls } = upsWithRates();
-      const ups = clientFromEnv(envFor('local'), fetchImpl);
-      expect(ups.envName).toBe('cie');
-
-      await ups.rate({ ...parties, withTransit: true });
-      await ups.createShipment({ ...parties, serviceCode: '03' });
-
-      const rated = bodyOf(calls, '/Shoptimeintransit').RateRequest.Shipment;
-      expect(rated.Package).not.toHaveProperty('PackageServiceOptions');
-      expect(rated.Package.PackageWeight.Weight).toBe('10');
-      expect(bodyOf(calls, '/ship').ShipmentRequest.Shipment.Package).not.toHaveProperty('PackageServiceOptions');
-    });
-
-    test('on: the admin simulation client, always on CIE, skips it too', () => {
-      setSkipDryIceInTest(true);
-      const simulation = client({ simulationOnly: true });
-      expect(simulation.buildPackage(parties.package)).not.toHaveProperty('PackageServiceOptions');
-    });
-
-    test('on: production UPS still gets the declaration', () => {
-      setSkipDryIceInTest(true);
-      const production = client({ env: 'production', runtime: 'production' });
-      expect(production.envName).toBe('production');
-      expect(production.buildPackage(parties.package).PackageServiceOptions).toEqual(DRY_ICE);
-    });
-
-    test('off (deploy value): CIE gets the declaration, and only true turns it on', () => {
-      expect(currentSkipDryIceInTest()).toBe(false);
-      expect(client().buildPackage(parties.package).PackageServiceOptions).toEqual(DRY_ICE);
-      setSkipDryIceInTest('true');
-      expect(currentSkipDryIceInTest()).toBe(false);
-    });
+  test('dryIceRequiresAir reads the state or the ZIP', () => {
+    expect(dryIceRequiresAir({ state: 'ak' })).toBe(true);
+    expect(dryIceRequiresAir({ zipcode: '00936-1234' })).toBe(true);
+    expect(dryIceRequiresAir({ zipcode: '99950' })).toBe(true);
+    expect(dryIceRequiresAir({ zipcode: '32801', state: 'FL' })).toBe(false);
+    expect(dryIceRequiresAir({ zipcode: '90210', state: 'CA' })).toBe(false);
+    expect(dryIceRequiresAir({})).toBe(false);
   });
 });

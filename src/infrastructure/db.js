@@ -109,6 +109,7 @@ const { AddCatalogSyncRunStripeAccount1700000000089 } = require('./migrations/17
 const { CreateCustomerPurchaseTrail1700000000090 } = require('./migrations/1700000000090-create-customer-purchase-trail');
 const { FillMissingRecipeLabels1700000000091 } = require('./migrations/1700000000091-fill-missing-recipe-labels');
 const { FillMissingRecipePresentations1700000000092 } = require('./migrations/1700000000092-fill-missing-recipe-presentations');
+const { DropUsSkipDryIceInTest1700000000093 } = require('./migrations/1700000000093-drop-us-skip-dry-ice-in-test');
 const { buildPackStockItemEntitySchema, buildPackStockMovementEntitySchema } = require('./entities/pack-stock.entity');
 const { buildBackgroundJobCursorEntitySchema } = require('./entities/background-job-cursor.entity');
 const { buildDeliveryClosedDayEntitySchema } = require('./entities/delivery-closed-day.entity');
@@ -243,7 +244,8 @@ function buildDataSourceOptions(env) {
       AddCatalogSyncRunStripeAccount1700000000089,
       CreateCustomerPurchaseTrail1700000000090,
       FillMissingRecipeLabels1700000000091,
-      FillMissingRecipePresentations1700000000092
+      FillMissingRecipePresentations1700000000092,
+      DropUsSkipDryIceInTest1700000000093
     ],
     synchronize: false,
     logging: false,

@@ -25,16 +25,55 @@ describe('ups pickRate', () => {
   });
 });
 
-describe('shipping service settings and the CIE dry ice switch', () => {
-  const { currentSkipDryIceInTest, setSkipDryIceInTest } = require('../src/infrastructure/shipping/ups-client');
-  afterEach(() => setSkipDryIceInTest(false));
+describe('US quote with dry ice to a destination that must travel by air (dry-ice-ground)', () => {
+  const br = { enabled: true, label: 'BR', center: { lat: 0, lng: 0 }, rule: {} };
+  const us = {
+    enabled: true,
+    cost: 12.9,
+    quote_mode: 'ups',
+    fallback_enabled: true,
+    ship_from: { zipcode: '33431', state: 'FL' },
+    package: { weight_lb: 10, dry_ice_kg: 0.5 },
+    allowed_service_codes: ['03']
+  };
+  const upsClient = () => ({
+    isConfigured: () => true,
+    rate: jest.fn().mockResolvedValue({ serviceCode: '03', monetaryValue: 33.44, currency: 'USD', transitDays: 1 })
+  });
 
-  test('loading or saving the settings sets the switch every UPS client reads', () => {
-    const base = { br: { enabled: true, label: 'BR', center: { lat: 0, lng: 0 }, rule: {} }, us: { enabled: true } };
-    const service = new ShippingService({ settings: { ...base, us: { ...base.us, skip_dry_ice_in_test: true } } });
-    expect(currentSkipDryIceInTest()).toBe(true);
-    service.settings = base;
-    expect(currentSkipDryIceInTest()).toBe(false);
+  test.each([
+    ['Hawaii by state', { zipCode: '96813', state: 'HI' }],
+    ['Alaska by ZIP alone', { zipCode: '99501' }],
+    ['Puerto Rico', { zipCode: '00901', state: 'PR' }]
+  ])('Ground only: %s is refused as outside_delivery_area without asking UPS', async (_name, payload) => {
+    const client = upsClient();
+    const service = new ShippingService({ settings: { br, us }, upsClient: client });
+
+    await expect(service.calculateUs(payload)).rejects.toMatchObject({
+      statusCode: 422,
+      details: { code: 'outside_delivery_area' }
+    });
+    expect(client.rate).not.toHaveBeenCalled();
+  });
+
+  test('an air service allowed, or no dry ice: the quote goes to UPS', async () => {
+    const withAir = upsClient();
+    await new ShippingService({ settings: { br, us: { ...us, allowed_service_codes: ['03', '02'] } }, upsClient: withAir })
+      .calculateUs({ zipCode: '96813', state: 'HI' })
+      .catch(() => {});
+    expect(withAir.rate).toHaveBeenCalled();
+
+    const noDryIce = upsClient();
+    await new ShippingService({ settings: { br, us: { ...us, package: { weight_lb: 10, dry_ice_kg: 0 } } }, upsClient: noDryIce })
+      .calculateUs({ zipCode: '96813', state: 'HI' })
+      .catch(() => {});
+    expect(noDryIce.rate).toHaveBeenCalled();
+  });
+
+  test('a contiguous-state address is quoted as before', async () => {
+    const client = upsClient();
+    await new ShippingService({ settings: { br, us }, upsClient: client }).calculateUs({ zipCode: '32801', state: 'FL' }).catch(() => {});
+    expect(client.rate).toHaveBeenCalledWith(expect.objectContaining({ allowedServiceCodes: ['03'] }));
   });
 });
 

@@ -4,6 +4,7 @@ const { AddUsDryIceKg1700000000069 } = require('../src/infrastructure/migrations
 const { AddBrDeliveryDays1700000000080 } = require('../src/infrastructure/migrations/1700000000080-add-br-delivery-days');
 const { AddUsShippingCharge1700000000087 } = require('../src/infrastructure/migrations/1700000000087-add-us-shipping-charge');
 const { AddUsSkipDryIceInTest1700000000088 } = require('../src/infrastructure/migrations/1700000000088-add-us-skip-dry-ice-in-test');
+const { DropUsSkipDryIceInTest1700000000093 } = require('../src/infrastructure/migrations/1700000000093-drop-us-skip-dry-ice-in-test');
 
 describe('CreateShippingSettingsTables1700000000010', () => {
   test('creates BR and US shipping settings tables and seeds defaults', async () => {
@@ -183,5 +184,37 @@ describe('AddUsSkipDryIceInTest1700000000088', () => {
     const { buildDataSourceOptions } = require('../src/infrastructure/db');
     const names = buildDataSourceOptions({}).migrations.map((migration) => migration.name);
     expect(names).toContain('AddUsSkipDryIceInTest1700000000088');
+  });
+});
+
+describe('DropUsSkipDryIceInTest1700000000093 (dry-ice-ground)', () => {
+  function runner({ hasTable = true, hasColumn = true } = {}) {
+    return {
+      hasTable: jest.fn().mockResolvedValue(hasTable),
+      hasColumn: jest.fn().mockResolvedValue(hasColumn),
+      query: jest.fn().mockResolvedValue(undefined)
+    };
+  }
+
+  test('drops skip_dry_ice_in_test, once', async () => {
+    const first = runner({ hasColumn: true });
+    await new DropUsSkipDryIceInTest1700000000093().up(first);
+    expect(first.query).toHaveBeenCalledWith('ALTER TABLE `shipping_us_settings` DROP COLUMN `skip_dry_ice_in_test`');
+
+    const again = runner({ hasColumn: false });
+    await new DropUsSkipDryIceInTest1700000000093().up(again);
+    expect(again.query).not.toHaveBeenCalled();
+  });
+
+  test('down adds the column back off', async () => {
+    const queryRunner = runner({ hasColumn: false });
+    await new DropUsSkipDryIceInTest1700000000093().down(queryRunner);
+    expect(queryRunner.query).toHaveBeenCalledWith('ALTER TABLE `shipping_us_settings` ADD COLUMN `skip_dry_ice_in_test` TINYINT(1) NOT NULL DEFAULT 0');
+  });
+
+  test('is registered last', () => {
+    const { buildDataSourceOptions } = require('../src/infrastructure/db');
+    const names = buildDataSourceOptions({}).migrations.map((migration) => migration.name);
+    expect(names[names.length - 1]).toBe('DropUsSkipDryIceInTest1700000000093');
   });
 });
