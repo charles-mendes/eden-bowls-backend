@@ -10,7 +10,8 @@ if (dsn && !isLocalDevelopment) {
   Sentry.init({
     dsn,
     environment: nodeEnv,
-    includeLocalVariables: true,
+    // No includeLocalVariables: it opens the Node inspector (inspector.open) in every API and cron process, and it
+    // would send local variable values, which can hold customer data or tokens, to Sentry.
     tracesSampler({ name, inheritOrSampleWith }) {
       if (
         name.includes('/health')
