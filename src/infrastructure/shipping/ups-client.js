@@ -21,16 +21,34 @@ const UPS_BASE_URLS = Object.freeze({
   production: 'https://onlinetools.ups.com'
 });
 
-// The admin switch skip_dry_ice_in_test, loaded with the shipping settings. Only the CIE host reads it: CIE drops
-// UPS Ground for a package with dry ice, and production UPS always gets the declaration.
-let skipDryIceInTest = false;
+// Dry ice by ground inside the 48 contiguous states is not regulated, and UPS handles it as any other Ground
+// package; UPS also does not offer Ground for a package that declares dry ice. So the DryIce option goes only
+// with air services. A shipment to or from Alaska, Hawaii, Puerto Rico (and the other territories) or Avalon, CA
+// moves as air, so there the dry ice is always declared and Ground is not offered (dry-ice-ground).
+const GROUND_SERVICE_CODES = new Set(['03']);
+const AIR_ONLY_STATES = new Set(['AK', 'HI', 'PR', 'VI', 'GU', 'AS', 'MP']);
+const AIR_ONLY_ZIP3 = new Set(['006', '007', '008', '009', '967', '968', '969', '995', '996', '997', '998', '999']);
+const AIR_ONLY_ZIP5 = new Set(['90704']);
 
-function setSkipDryIceInTest(value) {
-  skipDryIceInTest = value === true;
+function isGroundService(code) {
+  return GROUND_SERVICE_CODES.has(String(code || '').trim());
 }
 
-function currentSkipDryIceInTest() {
-  return skipDryIceInTest;
+// True when dry ice to (or from) this address must travel as air.
+function dryIceRequiresAir(party = {}) {
+  const state = String(party.state || '').trim().toUpperCase();
+  if (AIR_ONLY_STATES.has(state)) {
+    return true;
+  }
+  const zip = String(party.zipcode || party.postalCode || '').replace(/\D/g, '');
+  return AIR_ONLY_ZIP5.has(zip.slice(0, 5)) || AIR_ONLY_ZIP3.has(zip.slice(0, 3));
+}
+
+function shipmentDeclaresDryIce({ dryIceKg, serviceCode, shipFrom, shipTo }) {
+  if (!(Number(dryIceKg) > 0)) {
+    return false;
+  }
+  return !isGroundService(serviceCode) || dryIceRequiresAir(shipFrom) || dryIceRequiresAir(shipTo);
 }
 
 // Same credentials work on both hosts, so the client refuses a host that does not match the runtime.
@@ -262,9 +280,9 @@ class UpsClient {
     };
   }
 
-  buildPackage(pkg = {}) {
+  buildPackage(pkg = {}, { declareDryIce = false } = {}) {
     const dryIceKg = Number(pkg.dry_ice_kg);
-    const declareDryIce = dryIceKg > 0 && !(skipDryIceInTest && this.envName === 'cie');
+    const withDryIce = declareDryIce && dryIceKg > 0;
     return {
       PackagingType: { Code: '02', Description: 'Customer Supplied Package' },
       Dimensions: {
@@ -279,7 +297,7 @@ class UpsClient {
       },
       // Dry ice as a refrigerant (UN1845) under the US DOT rules. Rating needs the unit Description;
       // Shipping accepts it. Not medical, so no MedicalUseIndicator (ups-dry-ice).
-      ...(declareDryIce ? {
+      ...(withDryIce ? {
         PackageServiceOptions: {
           DryIce: {
             RegulationSet: 'CFR',
@@ -293,10 +311,44 @@ class UpsClient {
     };
   }
 
+  // UPS Shop rates every service of one package. With dry ice the Ground rows come from a request without the
+  // DryIce option and the air rows from one with it, so each service is rated as it would ship.
   async rate({ shipFrom, shipTo, package: pkg, allowedServiceCodes, withTransit = false, pickupDate }) {
+    const dryIceKg = Number((pkg || {}).dry_ice_kg);
+    const allowed = (allowedServiceCodes || []).map((code) => String(code).trim()).filter(Boolean);
+    const wantsGround = allowed.length === 0 || allowed.some(isGroundService);
+    const wantsAir = allowed.length === 0 || allowed.some((code) => !isGroundService(code));
+    const groundDeclares = shipmentDeclaresDryIce({ dryIceKg, serviceCode: '03', shipFrom, shipTo });
+    const airDeclares = Number.isFinite(dryIceKg) && dryIceKg > 0;
+    const shop = (declareDryIce) => this.shop({ shipFrom, shipTo, pkg, declareDryIce, withTransit, pickupDate });
+
+    let list;
+    if (groundDeclares === airDeclares || !wantsGround || !wantsAir) {
+      // One request: either nothing differs between Ground and air, or only one of them is allowed.
+      list = await shop(wantsGround ? groundDeclares : airDeclares);
+    } else {
+      const [groundRows, airRows] = await Promise.all([shop(groundDeclares), shop(airDeclares)]);
+      list = [
+        ...groundRows.filter((row) => isGroundService(row?.Service?.Code)),
+        ...airRows.filter((row) => !isGroundService(row?.Service?.Code))
+      ];
+    }
+
+    const selected = pickRate(list, allowedServiceCodes);
+    if (!selected) {
+      throw new HttpError(422, 'No UPS rates available for this destination.', { code: 'ups_no_rates' });
+    }
+
+    return {
+      ...selected,
+      ratedShipments: list
+    };
+  }
+
+  async shop({ shipFrom, shipTo, pkg, declareDryIce, withTransit, pickupDate }) {
     const shipper = this.buildAddress({ ...shipFrom, shipperNumber: this.accountNumber });
     const shipToAddress = this.buildAddress(shipTo);
-    const packageBody = this.buildPackage(pkg);
+    const packageBody = this.buildPackage(pkg, { declareDryIce });
 
     const body = {
       RateRequest: {
@@ -333,16 +385,7 @@ class UpsClient {
     const rated = response?.RateResponse?.RatedShipment
       || response?.RatedShipment
       || [];
-    const list = Array.isArray(rated) ? rated : [rated];
-    const selected = pickRate(list, allowedServiceCodes);
-    if (!selected) {
-      throw new HttpError(422, 'No UPS rates available for this destination.', { code: 'ups_no_rates' });
-    }
-
-    return {
-      ...selected,
-      ratedShipments: list
-    };
+    return Array.isArray(rated) ? rated : [rated];
   }
 
   // UPS Address Validation (XAV). CIE only answers for New York and California addresses.
@@ -396,7 +439,8 @@ class UpsClient {
     const boxes = Array.isArray(packages) && packages.length > 0 ? packages : [pkg];
     // Rating calls this field PackagingType; Shipping refuses that name and wants Packaging.
     const packageEntries = boxes.map((box) => {
-      const { PackagingType: packaging, ...packageBody } = this.buildPackage(box);
+      const declareDryIce = shipmentDeclaresDryIce({ dryIceKg: (box || {}).dry_ice_kg, serviceCode: code, shipFrom, shipTo });
+      const { PackagingType: packaging, ...packageBody } = this.buildPackage(box, { declareDryIce });
       return { ...packageBody, Packaging: packaging, Description: 'Eden Bowls' };
     });
     const body = {
@@ -580,6 +624,7 @@ module.exports = {
   pickRate,
   serviceLabel,
   SERVICE_LABELS,
-  setSkipDryIceInTest,
-  currentSkipDryIceInTest
+  isGroundService,
+  dryIceRequiresAir,
+  shipmentDeclaresDryIce
 };

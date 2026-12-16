@@ -8,7 +8,7 @@ const {
 } = require('../core/shipping-fee');
 const { currentBrDeliveryDays, setBrDeliveryDays, setBrDeliveryRadiusKm, setUsMaxTransitDays } = require('../core/delivery-closed-days');
 const { loadShippingSettings } = require('../infrastructure/shipping/shipping-settings');
-const { serviceLabel, setSkipDryIceInTest } = require('../infrastructure/shipping/ups-client');
+const { serviceLabel, isGroundService, dryIceRequiresAir } = require('../infrastructure/shipping/ups-client');
 
 function usStateCode(value) {
   const code = String(value || '').trim().toUpperCase();
@@ -43,8 +43,6 @@ class ShippingService {
     // Every Brazil delivery date (checkout, emails, queue, the customer's deliveries) counts this many business days.
     setBrDeliveryDays(value && value.br && value.br.rule ? value.br.rule.delivery_days : null);
     setUsMaxTransitDays(value && value.us ? value.us.max_transit_days : null);
-    // Every UPS request (quotes, the admin simulation, labels) reads the CIE dry ice switch from here.
-    setSkipDryIceInTest(Boolean(value && value.us && value.us.skip_dry_ice_in_test));
     // Saved settings may fix (or break) the US quote, so the checkout readiness probe asks UPS again.
     this.usReadinessProbe = null;
   }
@@ -237,6 +235,17 @@ class ShippingService {
         return this.buildUsFallbackQuote(zipcode, 'fallback');
       }
       throw new HttpError(422, 'US ship-from postal code is not configured.', { code: 'ship_from_missing' });
+    }
+
+    // Dry ice to Alaska, Hawaii, Puerto Rico, the territories or Avalon must travel by air (dry-ice-ground). With
+    // only Ground allowed the store does not serve them: say so instead of falling back to an unverified quote.
+    const allowedCodes = Array.isArray(us.allowed_service_codes) && us.allowed_service_codes.length
+      ? us.allowed_service_codes
+      : ['03'];
+    if (Number((us.package || {}).dry_ice_kg) > 0
+      && dryIceRequiresAir({ state: usStateCode(payload.state), zipcode })
+      && allowedCodes.every(isGroundService)) {
+      throw new HttpError(422, 'outside_delivery_area', { code: 'outside_delivery_area' });
     }
 
     try {
